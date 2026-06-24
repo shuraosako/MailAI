@@ -4,16 +4,28 @@ const state = {
   lastQuery: '',
   currentFolder: 'inbox',
   composeDraftId: null,
+  activeEmail: null,
+  replyAttachments: [],
+  composeAttachments: [],
 };
+
+// base64化で生バイトの約1.37倍に増えるため、サーバーのJSONボディ上限(30MB)を超えないよう生バイトの上限は控えめに取る
+const MAX_ATTACHMENTS_BYTES = 18 * 1024 * 1024;
 
 const el = (id) => document.getElementById(id);
 
 const AVATAR_COLORS = ['#4f6df5', '#e5604d', '#1f9d55', '#d68a1e', '#9456d1', '#1f9d9d', '#d14f8c'];
-const SUMMARY_CACHE_KEY = 'mailai_summaries';
+const SUMMARY_CACHE_PREFIX = 'mailai_summaries_v2:';
+const BACKGROUND_SUMMARIZE_LIMIT = 5; // dev: cap auto-summarize to avoid burning through the free Gemini quota
+
+// アカウントごとに要約キャッシュを分離する（異なるGmailアカウントを切り替えても結果が混ざらないように）
+function summaryCacheKey() {
+  return `${SUMMARY_CACHE_PREFIX}${state.activeEmail || 'default'}`;
+}
 
 function loadSummaryCache() {
   try {
-    return JSON.parse(localStorage.getItem(SUMMARY_CACHE_KEY)) || {};
+    return JSON.parse(localStorage.getItem(summaryCacheKey())) || {};
   } catch {
     return {};
   }
@@ -22,7 +34,7 @@ function loadSummaryCache() {
 function saveSummaryToCache(id, summary) {
   const cache = loadSummaryCache();
   cache[id] = summary;
-  localStorage.setItem(SUMMARY_CACHE_KEY, JSON.stringify(cache));
+  localStorage.setItem(summaryCacheKey(), JSON.stringify(cache));
 }
 
 function showToast(text) {
@@ -38,15 +50,32 @@ async function api(path, options = {}) {
     ...options,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'リクエストに失敗しました');
+  if (!res.ok) {
+    if (res.status === 401 && data.code === 'REAUTH_REQUIRED') {
+      showToast('再ログインが必要です');
+      checkAuth();
+    }
+    throw new Error(data.error || 'リクエストに失敗しました');
+  }
   return data;
 }
 
+function renderAccountSwitcher(accounts, activeEmail) {
+  const select = el('account-select');
+  select.innerHTML = (accounts || [])
+    .map((a) => `<option value="${escapeHtml(a)}" ${a === activeEmail ? 'selected' : ''}>${escapeHtml(a)}</option>`)
+    .join('');
+}
+
 async function checkAuth() {
-  const { authenticated } = await api('/auth/status');
+  const { authenticated, email, accounts } = await api('/auth/status');
   el('login-screen').classList.toggle('hidden', authenticated);
   el('app').classList.toggle('hidden', !authenticated);
-  if (authenticated) loadMessages();
+  if (authenticated) {
+    state.activeEmail = email;
+    renderAccountSwitcher(accounts, email);
+    loadMessages();
+  }
 }
 
 function escapeHtml(str) {
@@ -109,7 +138,7 @@ function buildMessageRow(m, summaryCache) {
   const { initial, color } = renderAvatar(name);
   const cached = summaryCache[m.id];
   const snippetHtml = cached
-    ? `<div class="snippet ai-summary" title="${escapeHtml(cached.conclusion)}">${escapeHtml(cached.conclusion)}</div>`
+    ? `<div class="snippet ai-summary" title="${escapeHtml(cached.conclusion)}">${escapeHtml(cached.gist || cached.conclusion)}</div>`
     : `<div class="snippet">${escapeHtml(m.snippet)}</div>`;
   const badgeHtml = isImportant(cached) ? '<span class="badge-important">要対応</span>' : '';
 
@@ -143,7 +172,7 @@ function updateRowWithSummary(id, summary) {
   if (!li) return;
   const snippetEl = li.querySelector('.snippet');
   if (snippetEl) {
-    snippetEl.textContent = summary.conclusion;
+    snippetEl.textContent = summary.gist || summary.conclusion;
     snippetEl.classList.add('ai-summary');
     snippetEl.title = summary.conclusion;
   }
@@ -210,7 +239,7 @@ async function loadMessages(query) {
     }
 
     if (state.currentFolder === 'inbox' || state.currentFolder === 'starred') {
-      backgroundSummarize(messages);
+      backgroundSummarize(messages.slice(0, BACKGROUND_SUMMARIZE_LIMIT));
     }
   } catch (err) {
     list.innerHTML = `<li class="empty-list">${escapeHtml(err.message)}</li>`;
@@ -276,9 +305,11 @@ async function selectMessage(id, liEl) {
   el('detail-content').classList.remove('hidden');
   el('summary-box').classList.add('hidden');
   el('reply-expanded').classList.add('hidden');
-  el('reply-collapsed').classList.remove('hidden');
+  el('reply-action-row').classList.remove('hidden');
   el('reply-points').value = '';
   el('reply-body').value = '';
+  state.replyAttachments = [];
+  rerenderReplyAttachments();
 
   try {
     const message = await api(`/api/messages/${id}`);
@@ -290,9 +321,11 @@ async function selectMessage(id, liEl) {
     el('detail-avatar').style.background = color;
     el('detail-from').textContent = message.from;
     el('detail-date').textContent = message.date;
-    el('detail-body').textContent = message.body;
+    renderMessageBody(message);
+    renderDetailAttachments(message);
     el('star-btn').textContent = message.starred ? '★' : '☆';
     el('star-btn').classList.toggle('active', message.starred);
+    markRowAsRead(id);
 
     const cached = loadSummaryCache()[id];
     if (cached) {
@@ -300,6 +333,20 @@ async function selectMessage(id, liEl) {
     } else {
       summarize();
     }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function setMessageUnread() {
+  if (!state.selectedId) return;
+  try {
+    await api(`/api/messages/${state.selectedId}/unread`, {
+      method: 'POST',
+      body: JSON.stringify({ unread: true }),
+    });
+    showToast('未読にしました');
+    loadMessages(state.lastQuery);
   } catch (err) {
     showToast(err.message);
   }
@@ -364,9 +411,181 @@ function extractEmailAddress(from) {
   return match ? match[1] : from;
 }
 
+function parseAddressList(value) {
+  return String(value || '')
+    .split(',')
+    .map((part) => extractEmailAddress(part.trim()))
+    .map((addr) => addr.trim())
+    .filter(Boolean);
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0KB';
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(0)}KB`;
+  return `${(kb / 1024).toFixed(1)}MB`;
+}
+
+function readFileAsAttachment(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const base64 = String(reader.result).split(',')[1] || '';
+      resolve({ filename: file.name, mimeType: file.type || 'application/octet-stream', content: base64, size: file.size });
+    };
+    reader.onerror = () => reject(new Error('ファイルの読み込みに失敗しました'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderAttachmentChips(listEl, attachments, onRemove) {
+  listEl.innerHTML = '';
+  attachments.forEach((att, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'attachment-chip';
+    chip.innerHTML = `📎 ${escapeHtml(att.filename)} (${formatBytes(att.size)}) <span class="remove-chip" role="button" title="削除">✕</span>`;
+    chip.querySelector('.remove-chip').addEventListener('click', () => onRemove(idx));
+    listEl.appendChild(chip);
+  });
+}
+
+async function addAttachmentsFromInput(inputEl, attachmentsArray, rerender) {
+  const files = Array.from(inputEl.files || []);
+  const currentTotal = attachmentsArray.reduce((sum, a) => sum + (a.size || 0), 0);
+  const newTotal = files.reduce((sum, f) => sum + f.size, 0);
+  if (currentTotal + newTotal > MAX_ATTACHMENTS_BYTES) {
+    showToast('添付ファイルの合計サイズが大きすぎます（上限20MB）');
+    inputEl.value = '';
+    return;
+  }
+  for (const file of files) {
+    try {
+      attachmentsArray.push(await readFileAsAttachment(file));
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+  inputEl.value = '';
+  rerender();
+}
+
+function rerenderReplyAttachments() {
+  renderAttachmentChips(el('reply-attachment-list'), state.replyAttachments, (idx) => {
+    state.replyAttachments.splice(idx, 1);
+    rerenderReplyAttachments();
+  });
+}
+
+function rerenderComposeAttachments() {
+  renderAttachmentChips(el('compose-attachment-list'), state.composeAttachments, (idx) => {
+    state.composeAttachments.splice(idx, 1);
+    rerenderComposeAttachments();
+  });
+}
+
+function renderDetailAttachments(message) {
+  const container = el('detail-attachments');
+  container.innerHTML = '';
+  const downloadable = (message.attachments || []).filter((att) => att.attachmentId);
+  if (downloadable.length === 0) {
+    container.classList.add('hidden');
+    return;
+  }
+  container.classList.remove('hidden');
+  downloadable.forEach((att) => {
+    const a = document.createElement('a');
+    a.className = 'attachment-chip';
+    a.href = `/api/messages/${message.id}/attachments/${att.attachmentId}?filename=${encodeURIComponent(att.filename)}&mimeType=${encodeURIComponent(att.mimeType)}`;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = `📎 ${att.filename} (${formatBytes(att.size)})`;
+    container.appendChild(a);
+  });
+}
+
+function renderMessageBody(message) {
+  const frame = el('detail-html-frame');
+  const textEl = el('detail-body');
+  if (message.html) {
+    textEl.classList.add('hidden');
+    frame.classList.remove('hidden');
+    frame.onload = () => {
+      try {
+        frame.style.height = `${frame.contentWindow.document.documentElement.scrollHeight}px`;
+      } catch {
+        // sandboxedで読めない場合は既定の高さのまま
+      }
+    };
+    frame.srcdoc = message.html;
+  } else {
+    frame.classList.add('hidden');
+    frame.srcdoc = '';
+    textEl.classList.remove('hidden');
+    textEl.textContent = message.body;
+  }
+}
+
+function markRowAsRead(id) {
+  const li = document.querySelector(`#message-list li[data-id="${id}"]`);
+  if (!li) return;
+  li.classList.remove('unread');
+  const dot = li.querySelector('.unread-dot');
+  if (dot) dot.remove();
+}
+
+function openReplyForm(mode) {
+  el('reply-action-row').classList.add('hidden');
+  el('reply-expanded').classList.remove('hidden');
+  state.replyAttachments = [];
+  rerenderReplyAttachments();
+  el('reply-cc-row').classList.add('hidden');
+  el('reply-bcc-row').classList.add('hidden');
+  el('reply-cc').value = '';
+  el('reply-bcc').value = '';
+  el('reply-points').value = '';
+  el('reply-body').value = '';
+
+  const msg = state.selectedMessage;
+  if (!msg) return;
+
+  if (mode === 'forward') {
+    el('reply-title').textContent = '転送';
+    el('reply-to').value = '';
+    el('reply-subject').value = msg.subject.startsWith('Fwd:') ? msg.subject : `Fwd: ${msg.subject}`;
+    el('reply-body').value = `\n\n---------- 転送メッセージ ----------\n差出人: ${msg.from}\n日時: ${msg.date}\n件名: ${msg.subject}\n宛先: ${msg.to}\n\n${msg.body}`;
+  } else {
+    el('reply-title').textContent = mode === 'replyAll' ? '全員に返信' : '返信を作成';
+    el('reply-to').value = extractEmailAddress(msg.from);
+    el('reply-subject').value = msg.subject.startsWith('Re:') ? msg.subject : `Re: ${msg.subject}`;
+    if (mode === 'replyAll') {
+      const senderEmail = extractEmailAddress(msg.from).toLowerCase();
+      const selfEmail = (state.activeEmail || '').toLowerCase();
+      const others = Array.from(
+        new Set([...parseAddressList(msg.to), ...parseAddressList(msg.cc)].map((a) => a.toLowerCase()))
+      ).filter((a) => a && a !== senderEmail && a !== selfEmail);
+      if (others.length > 0) {
+        el('reply-cc').value = others.join(', ');
+        el('reply-cc-row').classList.remove('hidden');
+      }
+    }
+  }
+  el('reply-points').focus();
+}
+
+function closeReplyForm() {
+  el('reply-expanded').classList.add('hidden');
+  el('reply-action-row').classList.remove('hidden');
+  el('reply-points').value = '';
+  el('reply-body').value = '';
+  state.replyAttachments = [];
+  rerenderReplyAttachments();
+}
+
 async function sendReply() {
   if (!state.selectedId) return;
   const to = el('reply-to').value.trim();
+  const cc = el('reply-cc').value.trim();
+  const bcc = el('reply-bcc').value.trim();
   const subject = el('reply-subject').value.trim();
   const body = el('reply-body').value.trim();
   if (!to || !subject || !body) {
@@ -378,13 +597,10 @@ async function sendReply() {
   try {
     await api(`/api/messages/${state.selectedId}/send`, {
       method: 'POST',
-      body: JSON.stringify({ to, subject, body }),
+      body: JSON.stringify({ to, cc, bcc, subject, body, attachments: state.replyAttachments }),
     });
     showToast('送信しました');
-    el('reply-expanded').classList.add('hidden');
-    el('reply-collapsed').classList.remove('hidden');
-    el('reply-points').value = '';
-    el('reply-body').value = '';
+    closeReplyForm();
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -395,8 +611,14 @@ async function sendReply() {
 
 function openCompose(draft) {
   state.composeDraftId = draft ? draft.id : null;
+  state.composeAttachments = [];
+  rerenderComposeAttachments();
   el('compose-title').textContent = draft ? '下書きを編集' : '新規作成';
   el('compose-to').value = draft ? draft.to : '';
+  el('compose-cc').value = (draft && draft.cc) || '';
+  el('compose-bcc').value = (draft && draft.bcc) || '';
+  el('compose-cc-row').classList.toggle('hidden', !(draft && draft.cc));
+  el('compose-bcc-row').classList.toggle('hidden', !(draft && draft.bcc));
   el('compose-subject').value = draft ? draft.subject : '';
   el('compose-points').value = '';
   el('compose-body-text').value = draft ? draft.body : '';
@@ -439,13 +661,15 @@ async function openComposeFromDraft(id) {
 
 async function handleComposeClose() {
   const to = el('compose-to').value.trim();
+  const cc = el('compose-cc').value.trim();
+  const bcc = el('compose-bcc').value.trim();
   const subject = el('compose-subject').value.trim();
   const body = el('compose-body-text').value.trim();
   if (to || subject || body) {
     try {
       await api('/api/drafts', {
         method: 'POST',
-        body: JSON.stringify({ draftId: state.composeDraftId, to, subject, body }),
+        body: JSON.stringify({ draftId: state.composeDraftId, to, cc, bcc, subject, body, attachments: state.composeAttachments }),
       });
       showToast('下書きを保存しました');
     } catch (err) {
@@ -458,6 +682,8 @@ async function handleComposeClose() {
 
 async function sendCompose() {
   const to = el('compose-to').value.trim();
+  const cc = el('compose-cc').value.trim();
+  const bcc = el('compose-bcc').value.trim();
   const subject = el('compose-subject').value.trim();
   const body = el('compose-body-text').value.trim();
   if (!to || !subject || !body) {
@@ -468,9 +694,17 @@ async function sendCompose() {
   el('compose-send-btn').textContent = '送信中...';
   try {
     if (state.composeDraftId) {
+      // 送信前に最新の入力内容（添付ファイル含む）で下書きを更新してから送信する
+      await api('/api/drafts', {
+        method: 'POST',
+        body: JSON.stringify({ draftId: state.composeDraftId, to, cc, bcc, subject, body, attachments: state.composeAttachments }),
+      });
       await api(`/api/drafts/${state.composeDraftId}/send`, { method: 'POST' });
     } else {
-      await api('/api/send', { method: 'POST', body: JSON.stringify({ to, subject, body }) });
+      await api('/api/send', {
+        method: 'POST',
+        body: JSON.stringify({ to, cc, bcc, subject, body, attachments: state.composeAttachments }),
+      });
     }
     showToast('送信しました');
     el('compose-modal').classList.add('hidden');
@@ -505,6 +739,24 @@ el('logout-btn').addEventListener('click', async () => {
   window.location.reload();
 });
 
+el('add-account-btn').addEventListener('click', () => {
+  window.location.href = '/auth/login';
+});
+
+el('account-select').addEventListener('change', async (e) => {
+  try {
+    await api('/auth/switch', { method: 'POST', body: JSON.stringify({ email: e.target.value }) });
+    state.activeEmail = e.target.value;
+    state.selectedId = null;
+    el('detail-empty').classList.remove('hidden');
+    el('detail-content').classList.add('hidden');
+    if (state.currentFolder === 'drafts') loadDrafts();
+    else loadMessages('');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
 el('refresh-btn').addEventListener('click', () => {
   if (state.currentFolder === 'drafts') loadDrafts();
   else loadMessages(el('search-input').value.trim());
@@ -516,17 +768,29 @@ el('star-btn').addEventListener('click', () => {
   toggleStar(state.selectedId, !isActive);
 });
 el('send-btn').addEventListener('click', sendReply);
+el('unread-btn').addEventListener('click', setMessageUnread);
+el('reply-cancel-btn').addEventListener('click', closeReplyForm);
 
-el('reply-collapsed').addEventListener('click', () => {
-  el('reply-collapsed').classList.add('hidden');
-  el('reply-expanded').classList.remove('hidden');
-  if (state.selectedMessage) {
-    el('reply-to').value = extractEmailAddress(state.selectedMessage.from);
-    el('reply-subject').value = state.selectedMessage.subject.startsWith('Re:')
-      ? state.selectedMessage.subject
-      : `Re: ${state.selectedMessage.subject}`;
-  }
-  el('reply-points').focus();
+document.querySelectorAll('#reply-action-row button').forEach((btn) => {
+  btn.addEventListener('click', () => openReplyForm(btn.dataset.replyMode));
+});
+
+el('reply-cc-toggle').addEventListener('click', () => {
+  el('reply-cc-row').classList.remove('hidden');
+  el('reply-bcc-row').classList.remove('hidden');
+});
+
+el('compose-cc-toggle').addEventListener('click', () => {
+  el('compose-cc-row').classList.remove('hidden');
+  el('compose-bcc-row').classList.remove('hidden');
+});
+
+el('reply-file-input').addEventListener('change', () => {
+  addAttachmentsFromInput(el('reply-file-input'), state.replyAttachments, rerenderReplyAttachments);
+});
+
+el('compose-file-input').addEventListener('change', () => {
+  addAttachmentsFromInput(el('compose-file-input'), state.composeAttachments, rerenderComposeAttachments);
 });
 
 let replyGenTimer;

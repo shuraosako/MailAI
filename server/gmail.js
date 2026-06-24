@@ -1,4 +1,5 @@
 const { google } = require('googleapis');
+const sanitizeHtml = require('sanitize-html');
 
 function getHeader(headers, name) {
   const h = headers.find((header) => header.name.toLowerCase() === name.toLowerCase());
@@ -9,31 +10,62 @@ function decodeBase64Url(data) {
   return Buffer.from(data, 'base64').toString('utf-8');
 }
 
-function extractBody(payload) {
-  if (!payload) return '';
+function base64UrlToBuffer(data) {
+  return Buffer.from(data.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+}
 
-  if (payload.body && payload.body.data && payload.mimeType === 'text/plain') {
-    return decodeBase64Url(payload.body.data);
+function stripHtmlTags(html) {
+  return html.replace(/<[^>]+>/g, ' ');
+}
+
+// メール本文(text/html両方)と添付ファイルのメタ情報を1回の再帰走査で収集する
+function collectParts(payload, ctx) {
+  if (!payload) return;
+
+  if (payload.filename && payload.body && (payload.body.attachmentId || payload.body.data)) {
+    ctx.attachments.push({
+      attachmentId: payload.body.attachmentId || null,
+      filename: payload.filename,
+      mimeType: payload.mimeType || 'application/octet-stream',
+      size: payload.body.size || 0,
+    });
+  } else if (payload.mimeType === 'text/plain' && payload.body && payload.body.data && !ctx.text) {
+    ctx.text = decodeBase64Url(payload.body.data);
+  } else if (payload.mimeType === 'text/html' && payload.body && payload.body.data && !ctx.html) {
+    ctx.html = decodeBase64Url(payload.body.data);
   }
 
   if (payload.parts) {
-    const plainPart = payload.parts.find((p) => p.mimeType === 'text/plain' && p.body && p.body.data);
-    if (plainPart) return decodeBase64Url(plainPart.body.data);
-
-    const htmlPart = payload.parts.find((p) => p.mimeType === 'text/html' && p.body && p.body.data);
-    if (htmlPart) return decodeBase64Url(htmlPart.body.data).replace(/<[^>]+>/g, ' ');
-
-    for (const part of payload.parts) {
-      const nested = extractBody(part);
-      if (nested) return nested;
-    }
+    payload.parts.forEach((part) => collectParts(part, ctx));
   }
+}
 
-  if (payload.body && payload.body.data) {
-    return decodeBase64Url(payload.body.data);
+// 受信したHTMLメールはそのまま表示せず、スクリプト・外部リンク先イベント等を除去してから渡す
+function sanitizeEmailHtml(html) {
+  return sanitizeHtml(html, {
+    allowedTags: sanitizeHtml.defaults.allowedTags.concat(['img', 'font', 'center', 'span']),
+    allowedAttributes: {
+      '*': ['style', 'class', 'align', 'width', 'height'],
+      a: ['href', 'name', 'target', 'rel'],
+      img: ['src', 'alt', 'width', 'height'],
+    },
+    allowedSchemes: ['http', 'https', 'mailto', 'cid'],
+    transformTags: {
+      a: sanitizeHtml.simpleTransform('a', { target: '_blank', rel: 'noopener noreferrer' }),
+    },
+  });
+}
+
+function extractBodyAndAttachments(payload) {
+  const ctx = { text: '', html: '', attachments: [] };
+  collectParts(payload, ctx);
+  if (!ctx.text && ctx.html) {
+    ctx.text = stripHtmlTags(ctx.html);
   }
-
-  return '';
+  if (ctx.html) {
+    ctx.html = sanitizeEmailHtml(ctx.html);
+  }
+  return ctx;
 }
 
 const FOLDER_QUERIES = {
@@ -42,6 +74,20 @@ const FOLDER_QUERIES = {
   sent: 'in:sent',
   trash: 'in:trash',
 };
+
+// Gmail APIへの同時リクエスト数を制限しつつ並列実行する（一覧件数が増えても一度に叩きすぎない）
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let index = 0;
+  async function worker() {
+    while (index < items.length) {
+      const current = index++;
+      results[current] = await fn(items[current], current);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
 
 async function listMessages(auth, { maxResults = 20, pageToken, q, folder = 'inbox' } = {}) {
   const gmail = google.gmail({ version: 'v1', auth });
@@ -54,13 +100,14 @@ async function listMessages(auth, { maxResults = 20, pageToken, q, folder = 'inb
   });
 
   const messages = listRes.data.messages || [];
-  const detailed = await Promise.all(
-    messages.map(async (m) => {
+  const detailed = await mapWithConcurrency(messages, 10, async (m) => {
       const msgRes = await gmail.users.messages.get({
         userId: 'me',
         id: m.id,
         format: 'metadata',
         metadataHeaders: ['From', 'Subject', 'Date'],
+        // 必要なフィールドのみ取得してペイロードサイズとレイテンシを削減する
+        fields: 'id,threadId,snippet,labelIds,payload/headers',
       });
       const headers = msgRes.data.payload.headers || [];
       return {
@@ -73,8 +120,7 @@ async function listMessages(auth, { maxResults = 20, pageToken, q, folder = 'inb
         unread: (msgRes.data.labelIds || []).includes('UNREAD'),
         starred: (msgRes.data.labelIds || []).includes('STARRED'),
       };
-    })
-  );
+  });
 
   return { messages: detailed, nextPageToken: listRes.data.nextPageToken || null };
 }
@@ -83,18 +129,51 @@ async function getMessage(auth, id) {
   const gmail = google.gmail({ version: 'v1', auth });
   const res = await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
   const headers = res.data.payload.headers || [];
+  const wasUnread = (res.data.labelIds || []).includes('UNREAD');
+
+  if (wasUnread) {
+    await gmail.users.messages.modify({
+      userId: 'me',
+      id,
+      requestBody: { removeLabelIds: ['UNREAD'] },
+    });
+  }
+
+  const { text, html, attachments } = extractBodyAndAttachments(res.data.payload);
 
   return {
     id: res.data.id,
     threadId: res.data.threadId,
     from: getHeader(headers, 'From'),
     to: getHeader(headers, 'To'),
+    cc: getHeader(headers, 'Cc'),
     subject: getHeader(headers, 'Subject') || '(件名なし)',
     date: getHeader(headers, 'Date'),
     messageId: getHeader(headers, 'Message-ID'),
-    body: extractBody(res.data.payload),
+    body: text,
+    html: html || null,
+    attachments,
     starred: (res.data.labelIds || []).includes('STARRED'),
+    unread: false,
   };
+}
+
+async function getAttachment(auth, messageId, attachmentId) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  const res = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: attachmentId });
+  return base64UrlToBuffer(res.data.data);
+}
+
+async function setUnread(auth, id, unread) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  const res = await gmail.users.messages.modify({
+    userId: 'me',
+    id,
+    requestBody: unread
+      ? { addLabelIds: ['UNREAD'] }
+      : { removeLabelIds: ['UNREAD'] },
+  });
+  return { unread: (res.data.labelIds || []).includes('UNREAD') };
 }
 
 async function setStarred(auth, id, starred) {
@@ -109,27 +188,99 @@ async function setStarred(auth, id, starred) {
   return { starred: (res.data.labelIds || []).includes('STARRED') };
 }
 
-function buildRawMessage({ to, subject, body, inReplyTo, references }) {
+// Header injection (CRLF) ガード: ヘッダー値に改行を含めると追加ヘッダーを注入できてしまうため除去する
+function sanitizeHeaderValue(value) {
+  return String(value || '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function encodeMimeHeader(value) {
+  const safe = sanitizeHeaderValue(value);
+  if (!safe || /^[\x00-\x7F]*$/.test(safe)) return safe;
+  return `=?UTF-8?B?${Buffer.from(safe, 'utf-8').toString('base64')}?=`;
+}
+
+// "表示名 <email>" を含むカンマ区切りのアドレスリストのうち、表示名部分だけをMIMEエンコードする
+function encodeAddressList(value) {
+  const safe = sanitizeHeaderValue(value);
+  if (!safe) return safe;
+  return safe
+    .split(',')
+    .map((addr) => addr.trim())
+    .filter(Boolean)
+    .map((addr) => {
+      const match = addr.match(/^"?([^"<]*)"?\s*(<[^>]+>)$/);
+      if (!match) return addr;
+      const namePart = match[1].trim();
+      const emailPart = match[2];
+      return namePart ? `${encodeMimeHeader(namePart)} ${emailPart}` : emailPart;
+    })
+    .join(', ');
+}
+
+function sanitizeFilename(filename) {
+  return String(filename || 'attachment').replace(/[\r\n"]+/g, '_');
+}
+
+function chunkBase64(base64) {
+  return base64.match(/.{1,76}/g)?.join('\r\n') || base64;
+}
+
+function buildRawMessage({ to, cc, bcc, subject, body, inReplyTo, references, attachments = [] }) {
   const headers = [
-    `To: ${to}`,
-    `Subject: ${subject}`,
-    'Content-Type: text/plain; charset=utf-8',
+    `To: ${encodeAddressList(to)}`,
+    `Subject: ${encodeMimeHeader(subject)}`,
     'MIME-Version: 1.0',
   ];
-  if (inReplyTo) headers.push(`In-Reply-To: ${inReplyTo}`);
-  if (references) headers.push(`References: ${references}`);
+  if (cc) headers.push(`Cc: ${encodeAddressList(cc)}`);
+  if (bcc) headers.push(`Bcc: ${encodeAddressList(bcc)}`);
+  if (inReplyTo) headers.push(`In-Reply-To: ${sanitizeHeaderValue(inReplyTo)}`);
+  if (references) headers.push(`References: ${sanitizeHeaderValue(references)}`);
 
-  const raw = `${headers.join('\r\n')}\r\n\r\n${body}`;
-  return Buffer.from(raw)
+  if (!attachments || attachments.length === 0) {
+    headers.push('Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit');
+    const raw = `${headers.join('\r\n')}\r\n\r\n${body}`;
+    return Buffer.from(raw, 'utf-8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+  }
+
+  const boundary = `mailai_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
+
+  const bodyPart = [
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    body,
+  ].join('\r\n');
+
+  const attachmentParts = attachments.map((att) => {
+    const filename = sanitizeFilename(att.filename);
+    const mimeType = att.mimeType || 'application/octet-stream';
+    return [
+      `--${boundary}`,
+      `Content-Type: ${mimeType}; name="${filename}"`,
+      `Content-Disposition: attachment; filename="${filename}"`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      chunkBase64(att.content),
+    ].join('\r\n');
+  });
+
+  const raw = `${headers.join('\r\n')}\r\n\r\n${[bodyPart, ...attachmentParts].join('\r\n\r\n')}\r\n\r\n--${boundary}--`;
+  return Buffer.from(raw, 'utf-8')
     .toString('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
 }
 
-async function sendMessage(auth, { to, subject, body, threadId, inReplyTo, references }) {
+async function sendMessage(auth, { to, cc, bcc, subject, body, threadId, inReplyTo, references, attachments }) {
   const gmail = google.gmail({ version: 'v1', auth });
-  const raw = buildRawMessage({ to, subject, body, inReplyTo, references });
+  const raw = buildRawMessage({ to, cc, bcc, subject, body, inReplyTo, references, attachments });
 
   const res = await gmail.users.messages.send({
     userId: 'me',
@@ -147,20 +298,19 @@ async function listDrafts(auth) {
   const listRes = await gmail.users.drafts.list({ userId: 'me', maxResults: 50 });
   const drafts = listRes.data.drafts || [];
 
-  const detailed = await Promise.all(
-    drafts.map(async (d) => {
-      const draftRes = await gmail.users.drafts.get({ userId: 'me', id: d.id, format: 'metadata' });
-      const headers = draftRes.data.message.payload.headers || [];
-      return {
-        id: draftRes.data.id,
-        messageId: draftRes.data.message.id,
-        to: getHeader(headers, 'To'),
-        subject: getHeader(headers, 'Subject') || '(件名なし)',
-        date: getHeader(headers, 'Date'),
-        snippet: draftRes.data.message.snippet,
-      };
-    })
-  );
+  const detailed = await mapWithConcurrency(drafts, 10, async (d) => {
+    const draftRes = await gmail.users.drafts.get({ userId: 'me', id: d.id, format: 'metadata' });
+    const headers = draftRes.data.message.payload.headers || [];
+    return {
+      id: draftRes.data.id,
+      messageId: draftRes.data.message.id,
+      to: getHeader(headers, 'To'),
+      cc: getHeader(headers, 'Cc'),
+      subject: getHeader(headers, 'Subject') || '(件名なし)',
+      date: getHeader(headers, 'Date'),
+      snippet: draftRes.data.message.snippet,
+    };
+  });
 
   return { drafts: detailed };
 }
@@ -174,14 +324,16 @@ async function getDraft(auth, id) {
     id: res.data.id,
     messageId: res.data.message.id,
     to: getHeader(headers, 'To'),
+    cc: getHeader(headers, 'Cc'),
+    bcc: getHeader(headers, 'Bcc'),
     subject: getHeader(headers, 'Subject') || '',
-    body: extractBody(res.data.message.payload),
+    body: extractBodyAndAttachments(res.data.message.payload).text,
   };
 }
 
-async function saveDraft(auth, { draftId, to, subject, body }) {
+async function saveDraft(auth, { draftId, to, cc, bcc, subject, body, attachments }) {
   const gmail = google.gmail({ version: 'v1', auth });
-  const raw = buildRawMessage({ to, subject, body });
+  const raw = buildRawMessage({ to, cc, bcc, subject, body, attachments });
 
   if (draftId) {
     const res = await gmail.users.drafts.update({
@@ -215,6 +367,9 @@ module.exports = {
   getMessage,
   sendMessage,
   setStarred,
+  setUnread,
+  getAttachment,
+  sanitizeFilename,
   listDrafts,
   getDraft,
   saveDraft,

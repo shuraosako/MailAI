@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
@@ -23,6 +23,10 @@
       <div class="brand">
         <span class="brand-icon">✉</span>
         <span class="brand-name">MailAI</span>
+      </div>
+      <div class="account-switcher">
+        <select id="account-select" title="アカウントを切り替え"></select>
+        <button id="add-account-btn" class="btn-icon" title="別のアカウントを追加">＋</button>
       </div>
       <button id="compose-btn" class="btn-compose">
         <span class="icon">✏️</span> 新規作成
@@ -76,6 +80,7 @@
               <div id="detail-date" class="muted"></div>
             </div>
             <button id="star-btn" class="btn-icon" title="ピン留め">☆</button>
+            <button id="unread-btn" class="btn-icon" title="未読にする">📩</button>
             <button id="summarize-btn" class="btn-secondary">🔄 再要約</button>
           </div>
         </header>
@@ -87,19 +92,32 @@
         </div>
 
         <div id="detail-body" class="detail-body"></div>
+        <iframe id="detail-html-frame" class="detail-html-frame hidden" sandbox="allow-same-origin allow-popups" title="メール本文(HTML)"></iframe>
+
+        <div id="detail-attachments" class="detail-attachments hidden"></div>
 
         <div class="reply-section">
-          <div class="reply-collapsed" id="reply-collapsed">
-            <span class="avatar avatar-sm">返</span>
-            <span class="reply-placeholder">返信を作成...</span>
+          <div class="reply-action-row" id="reply-action-row">
+            <button class="btn-secondary" data-reply-mode="reply">↩ 返信</button>
+            <button class="btn-secondary" data-reply-mode="replyAll">↩↩ 全員に返信</button>
+            <button class="btn-secondary" data-reply-mode="forward">➡ 転送</button>
           </div>
 
           <div class="reply-expanded hidden" id="reply-expanded">
-            <h3>返信を作成</h3>
+            <h3 id="reply-title">返信を作成</h3>
             <div class="field-row">
               <label for="reply-to">宛先</label>
               <input id="reply-to" type="text" />
             </div>
+            <div id="reply-cc-row" class="field-row hidden">
+              <label for="reply-cc">CC</label>
+              <input id="reply-cc" type="text" />
+            </div>
+            <div id="reply-bcc-row" class="field-row hidden">
+              <label for="reply-bcc">BCC</label>
+              <input id="reply-bcc" type="text" />
+            </div>
+            <button id="reply-cc-toggle" class="link-btn" type="button">CC/BCCを追加</button>
             <div class="field-row">
               <label for="reply-subject">件名</label>
               <input id="reply-subject" type="text" />
@@ -116,8 +134,14 @@
               </div>
             </div>
 
+            <div class="attachment-row">
+              <label class="btn-ghost file-label">📎 ファイルを添付<input id="reply-file-input" type="file" multiple hidden /></label>
+              <div id="reply-attachment-list" class="attachment-chip-list"></div>
+            </div>
+
             <div class="reply-actions">
               <button id="send-btn" class="btn-send">送信</button>
+              <button id="reply-cancel-btn" class="btn-ghost">キャンセル</button>
             </div>
           </div>
         </div>
@@ -132,16 +156,23 @@
     </div>
     <div class="compose-body">
       <input id="compose-to" type="text" placeholder="宛先" />
+      <div id="compose-cc-row" class="hidden"><input id="compose-cc" type="text" placeholder="CC" /></div>
+      <div id="compose-bcc-row" class="hidden"><input id="compose-bcc" type="text" placeholder="BCC" /></div>
+      <button id="compose-cc-toggle" class="link-btn" type="button">CC/BCCを追加</button>
       <input id="compose-subject" type="text" placeholder="件名" />
       <div class="live-editor-grid compose-editor-grid">
         <div class="live-editor-col">
           <label>要点（ここに入力）</label>
-          <textarea id="compose-points" rows="10" placeholder="伝えたい要点を入力..."></textarea>
+          <textarea id="compose-points" rows="16" placeholder="伝えたい要点を入力..."></textarea>
         </div>
         <div class="live-editor-col">
           <label>AI生成本文 <span id="compose-gen-status" class="gen-status hidden">✨ 生成中...</span></label>
-          <textarea id="compose-body-text" rows="10" placeholder="左に要点を入力すると、ここに自動で反映されます"></textarea>
+          <textarea id="compose-body-text" rows="16" placeholder="左に要点を入力すると、ここに自動で反映されます"></textarea>
         </div>
+      </div>
+      <div class="attachment-row">
+        <label class="btn-ghost file-label">📎 ファイルを添付<input id="compose-file-input" type="file" multiple hidden /></label>
+        <div id="compose-attachment-list" class="attachment-chip-list"></div>
       </div>
     </div>
     <div class="compose-footer">

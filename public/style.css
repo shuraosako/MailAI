@@ -110,6 +110,24 @@ button {
   padding: 0 4px;
 }
 
+.account-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.account-switcher select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  background: var(--surface);
+  color: var(--text);
+}
+
 .btn-compose {
   background: var(--accent);
   color: white;
@@ -451,23 +469,85 @@ button {
   box-shadow: var(--shadow);
 }
 
-/* ---------- Reply ---------- */
-.reply-collapsed {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  background: var(--surface);
+.detail-html-frame {
+  width: 100%;
+  min-height: 300px;
   border: 1px solid var(--border);
-  border-radius: 24px;
-  padding: 10px 16px;
-  cursor: pointer;
-  color: var(--text-muted);
-  font-size: 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin-bottom: 24px;
   box-shadow: var(--shadow);
 }
 
-.reply-collapsed:hover {
+.detail-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 24px;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 6px 12px;
+  font-size: 13px;
+  text-decoration: none;
+  color: var(--text);
+}
+
+.attachment-chip:hover {
   border-color: var(--accent);
+}
+
+.attachment-chip .remove-chip {
+  cursor: pointer;
+  color: var(--text-faint);
+  font-weight: bold;
+}
+
+.attachment-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.file-label {
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.attachment-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+  margin: 2px 0 10px;
+  display: inline-block;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+/* ---------- Reply ---------- */
+.reply-action-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
 .reply-expanded {
@@ -526,6 +606,12 @@ button {
   margin-top: 12px;
 }
 
+.live-editor-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 .live-editor-col label {
   display: flex;
   align-items: center;
@@ -534,6 +620,11 @@ button {
   font-weight: 600;
   color: var(--text-muted);
   margin-bottom: 4px;
+}
+
+.live-editor-col textarea {
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .gen-status {
@@ -580,7 +671,8 @@ button {
   position: fixed;
   bottom: 0;
   right: 32px;
-  width: 720px;
+  width: min(940px, calc(100vw - 64px));
+  max-height: 88vh;
   background: var(--surface);
   border-radius: 10px 10px 0 0;
   box-shadow: 0 -4px 24px rgba(20, 20, 40, 0.18);
@@ -618,6 +710,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 0;
+  overflow-y: auto;
 }
 
 .compose-body input {
@@ -648,7 +741,9 @@ button {
 }
 
 .compose-editor-grid textarea {
-  min-height: 180px;
+  min-height: 380px;
+  font-size: 15px;
+  line-height: 1.6;
   border: 1px solid var(--border);
   border-radius: 8px;
 }

@@ -1,5 +1,5 @@
 const { google } = require('googleapis');
-const { loadTokens, saveTokens, clearTokens } = require('./tokenStore');
+const { loadTokensForUser, saveTokensForUser, clearTokensForUser } = require('./tokenStore');
 
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
@@ -14,6 +14,12 @@ function createOAuthClient() {
     process.env.GOOGLE_CLIENT_SECRET,
     process.env.GOOGLE_REDIRECT_URI
   );
+}
+
+async function fetchUserEmail(oauth2Client) {
+  const oauth2 = google.oauth2({ version: 'v2', auth: oauth2Client });
+  const { data } = await oauth2.userinfo.get();
+  return data.email;
 }
 
 function registerAuthRoutes(app) {
@@ -35,7 +41,13 @@ function registerAuthRoutes(app) {
     try {
       const oauth2Client = createOAuthClient();
       const { tokens } = await oauth2Client.getToken(code);
-      saveTokens(tokens);
+      oauth2Client.setCredentials(tokens);
+      const email = await fetchUserEmail(oauth2Client);
+
+      saveTokensForUser(email, tokens);
+      req.session.accounts = Array.from(new Set([...(req.session.accounts || []), email]));
+      req.session.activeEmail = email;
+
       res.redirect('/');
     } catch (err) {
       console.error('OAuth callback error:', err);
@@ -43,30 +55,75 @@ function registerAuthRoutes(app) {
     }
   });
 
+  // アクティブなアカウントのみログアウトする（トークンも破棄）。他のアカウントはセッションに残る
   app.post('/auth/logout', (req, res) => {
-    clearTokens();
+    const email = req.session.activeEmail;
+    if (email) {
+      clearTokensForUser(email);
+      req.session.accounts = (req.session.accounts || []).filter((e) => e !== email);
+      req.session.activeEmail = req.session.accounts[0] || null;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/auth/switch', (req, res) => {
+    const { email } = req.body;
+    if (!email || !(req.session.accounts || []).includes(email)) {
+      return res.status(400).json({ error: '不明なアカウントです' });
+    }
+    req.session.activeEmail = email;
     res.json({ ok: true });
   });
 
   app.get('/auth/status', (req, res) => {
-    res.json({ authenticated: !!loadTokens() });
+    const accounts = req.session.accounts || [];
+    const activeEmail = req.session.activeEmail;
+    res.json({
+      authenticated: !!(activeEmail && loadTokensForUser(activeEmail)),
+      email: activeEmail || null,
+      accounts,
+    });
   });
 }
 
 function requireAuth(req, res, next) {
-  if (!loadTokens()) {
+  const email = req.session.activeEmail;
+  if (!email || !loadTokensForUser(email)) {
     return res.status(401).json({ error: 'Not authenticated' });
   }
   next();
 }
 
-function getAuthorizedClient() {
+function getAuthorizedClient(req) {
+  const email = req.session.activeEmail;
   const oauth2Client = createOAuthClient();
-  oauth2Client.setCredentials(loadTokens());
+  oauth2Client.setCredentials(loadTokensForUser(email));
   oauth2Client.on('tokens', (newTokens) => {
-    saveTokens(newTokens);
+    saveTokensForUser(email, newTokens);
   });
   return oauth2Client;
 }
 
-module.exports = { registerAuthRoutes, requireAuth, getAuthorizedClient };
+// リフレッシュトークン失効などGoogle側の再認証要求エラーを判定する
+function isReauthError(err) {
+  const code = err && (err.code || err.status || (err.response && err.response.status));
+  const reason = (err && err.response && err.response.data && err.response.data.error) || '';
+  return Number(code) === 401 || reason === 'invalid_grant';
+}
+
+// API呼び出し失敗時の共通処理: 再認証が必要ならセッションを失効させて401を返し、それ以外は500を返す
+function handleApiError(req, res, err, fallbackMessage) {
+  if (isReauthError(err)) {
+    const email = req.session.activeEmail;
+    if (email) {
+      clearTokensForUser(email);
+      req.session.accounts = (req.session.accounts || []).filter((e) => e !== email);
+      req.session.activeEmail = req.session.accounts[0] || null;
+    }
+    return res.status(401).json({ error: '再ログインが必要です', code: 'REAUTH_REQUIRED' });
+  }
+  console.error(err);
+  return res.status(500).json({ error: fallbackMessage });
+}
+
+module.exports = { registerAuthRoutes, requireAuth, getAuthorizedClient, handleApiError };

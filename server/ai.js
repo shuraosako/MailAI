@@ -1,6 +1,6 @@
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+﻿const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-const MODEL = 'gemini-2.5-flash';
+const MODEL = 'gemini-2.5-flash-lite';
 
 const SIGNATURE = (process.env.MAIL_SIGNATURE || '').replace(/\\n/g, '\n');
 
@@ -9,19 +9,38 @@ function getModel(systemInstruction) {
   return genAI.getGenerativeModel({ model: MODEL, systemInstruction });
 }
 
+async function generateWithRetry(model, prompt, retries = 2) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await model.generateContent(prompt);
+    } catch (err) {
+      const isOverloaded = err.status === 503;
+      if (!isOverloaded || attempt === retries) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
+    }
+  }
+}
+
 async function summarizeEmail({ subject, from, body }) {
   const model = getModel(
     '与えられたメールを日本語で要約するアシスタントです。出力は必ず次のJSON形式のみで返してください（説明文や```は不要）: ' +
-      '{"conclusion": "結論の要約", "action": "要対応事項（なければ\\"特になし\\"）", "deadline": "期日（なければ\\"記載なし\\"）"}'
+      '{"gist": "一覧でひと目で内容がわかる超短文要約（15〜20文字程度、句点なし）", ' +
+      '"conclusion": "結論の要約（1〜2文）", ' +
+      '"action": "受信者が実際に行うべき対応（返信・申込・支払いなど）。なければ必ず\\"特になし\\"", ' +
+      '"deadline": "期日（なければ\\"記載なし\\"）"}\n' +
+      '"action"は厳しめに判定してください。セキュリティ通知、ログイン通知、広告・キャンペーン案内、ニュースレター、求人紹介、自動送信の通知メールなどは、' +
+      '受信者が今すぐ何かする必要がない限り"特になし"としてください。送信者から明確に返信・確認・申込・支払いなどを求められている場合のみactionを記載してください。'
   );
-  const result = await model.generateContent(`件名: ${subject}\n送信者: ${from}\n本文:\n${body}`);
+  const result = await generateWithRetry(model, `件名: ${subject}\n送信者: ${from}\n本文:\n${body}`);
   const text = result.response.text();
 
   try {
     const jsonMatch = text.match(/\{[\s\S]*\}/);
-    return JSON.parse(jsonMatch ? jsonMatch[0] : text);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+    // ...parsedを先に展開しないと、parsed.gistが空文字列の場合にフォールバックが上書きされて消える
+    return { ...parsed, gist: parsed.gist || parsed.conclusion };
   } catch (err) {
-    return { conclusion: text, action: '特になし', deadline: '記載なし' };
+    return { gist: text.slice(0, 20), conclusion: text, action: '特になし', deadline: '記載なし' };
   }
 }
 
@@ -31,7 +50,7 @@ async function generateReply({ points, originalEmail }) {
       '宛先の挨拶から始め、要点を自然な文章にまとめ、結びの挨拶で終えてください。署名は含めないでください（システムが別途付加します）。' +
       '出力はメール本文のテキストのみとし、件名や前置きの説明は含めないでください。'
   );
-  const result = await model.generateContent(
+  const result = await generateWithRetry(model, 
     `元のメール（件名: ${originalEmail.subject}、送信者: ${originalEmail.from}）:\n${originalEmail.body}\n\n返信で伝えたい要点:\n${points}`
   );
   const text = result.response.text();
@@ -44,7 +63,7 @@ async function composeEmail({ points }) {
       '宛先への挨拶から始め、要点を自然な文章にまとめ、結びの挨拶で終えてください。署名は含めないでください（システムが別途付加します）。' +
       '出力はメール本文のテキストのみとし、件名や前置きの説明は含めないでください。'
   );
-  const result = await model.generateContent(`メールで伝えたい要点:\n${points}`);
+  const result = await generateWithRetry(model, `メールで伝えたい要点:\n${points}`);
   const text = result.response.text();
   return `${text.trim()}\n\n${SIGNATURE}`;
 }

@@ -12,6 +12,8 @@
     "@google/generative-ai": "^0.24.1",
     "dotenv": "^16.4.5",
     "express": "^4.21.2",
-    "googleapis": "^144.0.0"
+    "express-session": "^1.19.0",
+    "googleapis": "^144.0.0",
+    "sanitize-html": "^2.17.5"
   }
 }
