@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MailAI</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="login-screen">
+    <div class="login-card">
+      <div class="brand">
+        <span class="brand-icon">✉</span>
+        <span class="brand-name">MailAI</span>
+      </div>
+      <p class="login-tagline">Gmailを賢く、速く。AIがメールを要約し、返信文まで書いてくれます。</p>
+      <button id="login-btn" class="btn-primary btn-large">Googleでログイン</button>
+    </div>
+  </div>
+
+  <div id="app" class="hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-icon">✉</span>
+        <span class="brand-name">MailAI</span>
+      </div>
+      <button id="compose-btn" class="btn-compose">
+        <span class="icon">✏️</span> 新規作成
+      </button>
+      <nav class="folder-nav">
+        <div class="folder-item active" data-folder="inbox">
+          <span class="icon">📥</span> 受信トレイ
+        </div>
+        <div class="folder-item" data-folder="starred">
+          <span class="icon">⭐</span> スター付き
+        </div>
+        <div class="folder-item" data-folder="drafts">
+          <span class="icon">📝</span> 下書き
+        </div>
+        <div class="folder-item" data-folder="sent">
+          <span class="icon">📤</span> 送信済み
+        </div>
+        <div class="folder-item" data-folder="trash">
+          <span class="icon">🗑️</span> ゴミ箱
+        </div>
+      </nav>
+      <button id="refresh-btn" class="btn-ghost">⟳ 更新</button>
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="btn-ghost">ログアウト</button>
+      </div>
+    </aside>
+
+    <section class="list-pane">
+      <div class="list-header">
+        <div class="search-box">
+          <span class="icon">🔍</span>
+          <input id="search-input" type="text" placeholder="メールを検索" />
+        </div>
+      </div>
+      <ul id="message-list" class="message-list"></ul>
+    </section>
+
+    <section class="detail-pane">
+      <div id="detail-empty" class="detail-empty">
+        <div class="empty-illustration">✉</div>
+        <p>メールを選択してください</p>
+      </div>
+
+      <div id="detail-content" class="detail-content hidden">
+        <header class="detail-header">
+          <h1 id="detail-subject"></h1>
+          <div class="detail-meta-row">
+            <div id="detail-avatar" class="avatar"></div>
+            <div class="detail-meta-text">
+              <div id="detail-from"></div>
+              <div id="detail-date" class="muted"></div>
+            </div>
+            <button id="star-btn" class="btn-icon" title="ピン留め">☆</button>
+            <button id="summarize-btn" class="btn-secondary">🔄 再要約</button>
+          </div>
+        </header>
+
+        <div id="summary-box" class="summary-box hidden">
+          <div class="summary-row"><span class="summary-label">結論</span><span id="summary-conclusion"></span></div>
+          <div class="summary-row"><span class="summary-label">要対応</span><span id="summary-action"></span></div>
+          <div class="summary-row"><span class="summary-label">期日</span><span id="summary-deadline"></span></div>
+        </div>
+
+        <div id="detail-body" class="detail-body"></div>
+
+        <div class="reply-section">
+          <div class="reply-collapsed" id="reply-collapsed">
+            <span class="avatar avatar-sm">返</span>
+            <span class="reply-placeholder">返信を作成...</span>
+          </div>
+
+          <div class="reply-expanded hidden" id="reply-expanded">
+            <h3>返信を作成</h3>
+            <div class="field-row">
+              <label for="reply-to">宛先</label>
+              <input id="reply-to" type="text" />
+            </div>
+            <div class="field-row">
+              <label for="reply-subject">件名</label>
+              <input id="reply-subject" type="text" />
+            </div>
+
+            <div class="live-editor-grid">
+              <div class="live-editor-col">
+                <label>要点（ここに入力）</label>
+                <textarea id="reply-points" rows="12" placeholder="伝えたい要点を入力（例: 了承します。来週の月曜に伺います。）"></textarea>
+              </div>
+              <div class="live-editor-col">
+                <label>AI生成本文 <span id="reply-gen-status" class="gen-status hidden">✨ 生成中...</span></label>
+                <textarea id="reply-body" rows="12" placeholder="左に要点を入力すると、ここに自動で反映されます"></textarea>
+              </div>
+            </div>
+
+            <div class="reply-actions">
+              <button id="send-btn" class="btn-send">送信</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="compose-modal" class="compose-modal hidden">
+    <div class="compose-header">
+      <span id="compose-title">新規作成</span>
+      <button id="compose-close-btn" class="btn-icon-flat">✕</button>
+    </div>
+    <div class="compose-body">
+      <input id="compose-to" type="text" placeholder="宛先" />
+      <input id="compose-subject" type="text" placeholder="件名" />
+      <div class="live-editor-grid compose-editor-grid">
+        <div class="live-editor-col">
+          <label>要点（ここに入力）</label>
+          <textarea id="compose-points" rows="10" placeholder="伝えたい要点を入力..."></textarea>
+        </div>
+        <div class="live-editor-col">
+          <label>AI生成本文 <span id="compose-gen-status" class="gen-status hidden">✨ 生成中...</span></label>
+          <textarea id="compose-body-text" rows="10" placeholder="左に要点を入力すると、ここに自動で反映されます"></textarea>
+        </div>
+      </div>
+    </div>
+    <div class="compose-footer">
+      <button id="compose-send-btn" class="btn-send">送信</button>
+      <button id="compose-delete-btn" class="btn-ghost-danger hidden">下書きを削除</button>
+    </div>
+  </div>
+
+  <div id="toast" class="hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
