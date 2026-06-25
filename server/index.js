@@ -7,9 +7,17 @@ const { registerAuthRoutes, requireAuth, getAuthorizedClient, handleApiError } =
 const {
   listMessages,
   getMessage,
+  getThread,
   sendMessage,
   setStarred,
   setUnread,
+  archiveMessage,
+  trashMessage,
+  untrashMessage,
+  deleteMessagePermanently,
+  listLabels,
+  addLabel,
+  removeLabel,
   getAttachment,
   sanitizeFilename,
   listDrafts,
@@ -19,20 +27,44 @@ const {
   sendDraft,
 } = require('./gmail');
 const { summarizeEmail, generateReply, composeEmail } = require('./ai');
+const logger = require('./logger');
+
+process.on('uncaughtException', (err) => {
+  logger.error('uncaughtException', { error: err.message, stack: err.stack });
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error('unhandledRejection', { error: reason instanceof Error ? reason.message : String(reason) });
+});
 
 const REQUIRED_ENV_VARS = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REDIRECT_URI', 'GEMINI_API_KEY'];
 const missingEnvVars = REQUIRED_ENV_VARS.filter((key) => !process.env[key]);
 if (missingEnvVars.length > 0) {
-  console.error(`起動エラー: 必須の環境変数が設定されていません: ${missingEnvVars.join(', ')}`);
+  logger.error('起動エラー: 必須の環境変数が設定されていません', { missing: missingEnvVars });
   console.error('.env.example を参考に .env を作成してください。');
   process.exit(1);
 }
 if (!process.env.SESSION_SECRET) {
-  console.warn('警告: SESSION_SECRET が未設定です。開発用の一時的な値を使用します。本番環境では必ず設定してください。');
+  logger.warn('SESSION_SECRET が未設定です。開発用の一時的な値を使用します。本番環境では必ず設定してください。');
 }
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// 構造化アクセスログ: メソッド・パス・ステータス・所要時間・操作中のアカウントを記録する
+app.use((req, res, next) => {
+  const start = Date.now();
+  res.on('finish', () => {
+    logger.info('request', {
+      method: req.method,
+      path: req.path,
+      status: res.statusCode,
+      durationMs: Date.now() - start,
+      email: (req.session && req.session.activeEmail) || null,
+    });
+  });
+  next();
+});
 
 // 添付ファイルをbase64でJSONに含めて送るため、デフォルトの100kb制限を緩和する
 // (クライアント側の添付合計上限はbase64化による約1.37倍の膨張を見込んでこれより小さく設定している)
@@ -157,6 +189,16 @@ app.get('/api/messages/:id', requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/threads/:id', requireAuth, async (req, res) => {
+  try {
+    const auth = getAuthorizedClient(req);
+    const messages = await getThread(auth, req.params.id);
+    res.json({ messages });
+  } catch (err) {
+    handleApiError(req, res, err, 'スレッドの取得に失敗しました');
+  }
+});
+
 app.post('/api/messages/:id/star', requireAuth, async (req, res) => {
   try {
     const { starred } = req.body;
@@ -165,6 +207,69 @@ app.post('/api/messages/:id/star', requireAuth, async (req, res) => {
     res.json(result);
   } catch (err) {
     handleApiError(req, res, err, 'ピン留めの更新に失敗しました');
+  }
+});
+
+app.post('/api/messages/:id/archive', requireAuth, async (req, res) => {
+  try {
+    await archiveMessage(getAuthorizedClient(req), req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(req, res, err, 'アーカイブに失敗しました');
+  }
+});
+
+app.post('/api/messages/:id/trash', requireAuth, async (req, res) => {
+  try {
+    await trashMessage(getAuthorizedClient(req), req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(req, res, err, 'ゴミ箱への移動に失敗しました');
+  }
+});
+
+app.post('/api/messages/:id/untrash', requireAuth, async (req, res) => {
+  try {
+    await untrashMessage(getAuthorizedClient(req), req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(req, res, err, 'ゴミ箱からの復元に失敗しました');
+  }
+});
+
+app.delete('/api/messages/:id', requireAuth, async (req, res) => {
+  try {
+    await deleteMessagePermanently(getAuthorizedClient(req), req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(req, res, err, '完全な削除に失敗しました');
+  }
+});
+
+app.get('/api/labels', requireAuth, async (req, res) => {
+  try {
+    const labels = await listLabels(getAuthorizedClient(req));
+    res.json({ labels });
+  } catch (err) {
+    handleApiError(req, res, err, 'ラベルの取得に失敗しました');
+  }
+});
+
+app.post('/api/messages/:id/labels/:labelId', requireAuth, async (req, res) => {
+  try {
+    await addLabel(getAuthorizedClient(req), req.params.id, req.params.labelId);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(req, res, err, 'ラベルの追加に失敗しました');
+  }
+});
+
+app.delete('/api/messages/:id/labels/:labelId', requireAuth, async (req, res) => {
+  try {
+    await removeLabel(getAuthorizedClient(req), req.params.id, req.params.labelId);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(req, res, err, 'ラベルの削除に失敗しました');
   }
 });
 
@@ -249,5 +354,5 @@ app.get('/api/messages/:id/attachments/:attachmentId', requireAuth, async (req, 
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 app.listen(PORT, () => {
-  console.log(`MailAI server running at http://localhost:${PORT}`);
+  logger.info('server_started', { port: PORT, url: `http://localhost:${PORT}` });
 });

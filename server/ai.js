@@ -9,15 +9,33 @@ function getModel(systemInstruction) {
   return genAI.getGenerativeModel({ model: MODEL, systemInstruction });
 }
 
-async function generateWithRetry(model, prompt, retries = 2) {
+const RETRYABLE_STATUS_CODES = new Set([429, 503]);
+
+// sleepFnはテストから実待機なしで注入できるようにするためのフック（本番では実際にsetTimeoutで待つ）
+async function generateWithRetry(model, prompt, retries = 3, sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       return await model.generateContent(prompt);
     } catch (err) {
-      const isOverloaded = err.status === 503;
-      if (!isOverloaded || attempt === retries) throw err;
-      await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
+      const isRetryable = RETRYABLE_STATUS_CODES.has(err.status);
+      if (!isRetryable || attempt === retries) throw err;
+      // 429(レート制限)は503(過負荷)より長めに待つ。指数バックオフ + ジッターで再試行する
+      const baseDelay = err.status === 429 ? 3000 : 1500;
+      const delay = baseDelay * 2 ** attempt + Math.random() * 500;
+      await sleepFn(delay);
     }
+  }
+}
+
+// Geminiの応答テキストをパースする。JSON形式でない/壊れている場合は本文をそのまま要約として使うフォールバック
+function parseSummaryResponse(text) {
+  try {
+    const jsonMatch = text.match(/\{[\s\S]*\}/);
+    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+    // ...parsedを先に展開しないと、parsed.gistが空文字列の場合にフォールバックが上書きされて消える
+    return { ...parsed, gist: parsed.gist || parsed.conclusion };
+  } catch (err) {
+    return { gist: text.slice(0, 20), conclusion: text, action: '特になし', deadline: '記載なし' };
   }
 }
 
@@ -32,16 +50,7 @@ async function summarizeEmail({ subject, from, body }) {
       '受信者が今すぐ何かする必要がない限り"特になし"としてください。送信者から明確に返信・確認・申込・支払いなどを求められている場合のみactionを記載してください。'
   );
   const result = await generateWithRetry(model, `件名: ${subject}\n送信者: ${from}\n本文:\n${body}`);
-  const text = result.response.text();
-
-  try {
-    const jsonMatch = text.match(/\{[\s\S]*\}/);
-    const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
-    // ...parsedを先に展開しないと、parsed.gistが空文字列の場合にフォールバックが上書きされて消える
-    return { ...parsed, gist: parsed.gist || parsed.conclusion };
-  } catch (err) {
-    return { gist: text.slice(0, 20), conclusion: text, action: '特になし', deadline: '記載なし' };
-  }
+  return parseSummaryResponse(result.response.text());
 }
 
 async function generateReply({ points, originalEmail }) {
@@ -68,4 +77,4 @@ async function composeEmail({ points }) {
   return `${text.trim()}\n\n${SIGNATURE}`;
 }
 
-module.exports = { summarizeEmail, generateReply, composeEmail, SIGNATURE };
+module.exports = { summarizeEmail, generateReply, composeEmail, SIGNATURE, generateWithRetry, parseSummaryResponse };

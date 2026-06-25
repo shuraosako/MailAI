@@ -1,5 +1,6 @@
 const { google } = require('googleapis');
 const { loadTokensForUser, saveTokensForUser, clearTokensForUser } = require('./tokenStore');
+const logger = require('./logger');
 
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
@@ -50,7 +51,7 @@ function registerAuthRoutes(app) {
 
       res.redirect('/');
     } catch (err) {
-      console.error('OAuth callback error:', err);
+      logger.error('OAuth callback error', { error: err.message, stack: err.stack });
       res.status(500).send('Authentication failed');
     }
   });
@@ -122,8 +123,14 @@ function handleApiError(req, res, err, fallbackMessage) {
     }
     return res.status(401).json({ error: '再ログインが必要です', code: 'REAUTH_REQUIRED' });
   }
-  console.error(err);
+  logger.error('api_error', {
+    path: req.path,
+    method: req.method,
+    error: err.message,
+    stack: err.stack,
+    email: (req.session && req.session.activeEmail) || null,
+  });
   return res.status(500).json({ error: fallbackMessage });
 }
 
-module.exports = { registerAuthRoutes, requireAuth, getAuthorizedClient, handleApiError };
+module.exports = { registerAuthRoutes, requireAuth, getAuthorizedClient, handleApiError, isReauthError };

@@ -25,43 +25,79 @@
         <span class="brand-name">MailAI</span>
       </div>
       <div class="account-switcher">
-        <select id="account-select" title="アカウントを切り替え"></select>
-        <button id="add-account-btn" class="btn-icon" title="別のアカウントを追加">＋</button>
+        <select id="account-select" aria-label="アカウントを切り替え" title="アカウントを切り替え"></select>
+        <button id="add-account-btn" class="btn-icon" aria-label="別のアカウントを追加" title="別のアカウントを追加">＋</button>
       </div>
       <button id="compose-btn" class="btn-compose">
-        <span class="icon">✏️</span> 新規作成
+        <span class="icon" aria-hidden="true">✏️</span> 新規作成
       </button>
-      <nav class="folder-nav">
-        <div class="folder-item active" data-folder="inbox">
-          <span class="icon">📥</span> 受信トレイ
+      <nav class="folder-nav" aria-label="フォルダ">
+        <div class="folder-item active" data-folder="inbox" role="button" tabindex="0">
+          <span class="icon" aria-hidden="true">📥</span> 受信トレイ
         </div>
-        <div class="folder-item" data-folder="starred">
-          <span class="icon">⭐</span> スター付き
+        <div class="folder-item" data-folder="starred" role="button" tabindex="0">
+          <span class="icon" aria-hidden="true">⭐</span> スター付き
         </div>
-        <div class="folder-item" data-folder="drafts">
-          <span class="icon">📝</span> 下書き
+        <div class="folder-item" data-folder="drafts" role="button" tabindex="0">
+          <span class="icon" aria-hidden="true">📝</span> 下書き
         </div>
-        <div class="folder-item" data-folder="sent">
-          <span class="icon">📤</span> 送信済み
+        <div class="folder-item" data-folder="sent" role="button" tabindex="0">
+          <span class="icon" aria-hidden="true">📤</span> 送信済み
         </div>
-        <div class="folder-item" data-folder="trash">
-          <span class="icon">🗑️</span> ゴミ箱
+        <div class="folder-item" data-folder="trash" role="button" tabindex="0">
+          <span class="icon" aria-hidden="true">🗑️</span> ゴミ箱
         </div>
       </nav>
+      <nav id="label-nav" class="label-nav" aria-label="ラベル"></nav>
       <button id="refresh-btn" class="btn-ghost">⟳ 更新</button>
       <div class="sidebar-footer">
+        <button id="theme-toggle-btn" class="btn-ghost" aria-label="ダークモード切替">🌙 ダークモード</button>
         <button id="logout-btn" class="btn-ghost">ログアウト</button>
       </div>
     </aside>
 
     <section class="list-pane">
       <div class="list-header">
-        <div class="search-box">
-          <span class="icon">🔍</span>
-          <input id="search-input" type="text" placeholder="メールを検索" />
+        <div class="search-box-row">
+          <div class="search-box">
+            <span class="icon" aria-hidden="true">🔍</span>
+            <input id="search-input" type="text" placeholder="メールを検索" aria-label="メールを検索" />
+          </div>
+          <button id="filter-toggle-btn" class="btn-icon" aria-label="検索フィルタ" aria-haspopup="true" title="検索フィルタ">🔧</button>
+        </div>
+        <div id="filter-panel" class="filter-panel hidden">
+          <label class="filter-row"><input type="checkbox" id="filter-unread" /> 未読のみ</label>
+          <label class="filter-row"><input type="checkbox" id="filter-attachment" /> 添付ファイルあり</label>
+          <label class="filter-row"><input type="checkbox" id="filter-starred" /> スター付き</label>
+          <label class="filter-row" for="filter-from">送信者
+            <input id="filter-from" type="text" placeholder="例: example@gmail.com" />
+          </label>
+          <label class="filter-row" for="filter-date">期間
+            <select id="filter-date">
+              <option value="">指定なし</option>
+              <option value="1d">24時間以内</option>
+              <option value="7d">1週間以内</option>
+              <option value="30d">1か月以内</option>
+            </select>
+          </label>
+          <div class="filter-actions">
+            <button id="filter-apply-btn" class="btn-secondary">適用</button>
+            <button id="filter-clear-btn" class="btn-ghost">クリア</button>
+          </div>
         </div>
       </div>
-      <ul id="message-list" class="message-list"></ul>
+      <div id="bulk-action-bar" class="bulk-action-bar hidden">
+        <span id="bulk-count"></span>
+        <button id="bulk-read-btn" class="btn-ghost">既読</button>
+        <button id="bulk-unread-btn" class="btn-ghost">未読</button>
+        <button id="bulk-archive-btn" class="btn-ghost">アーカイブ</button>
+        <button id="bulk-trash-btn" class="btn-ghost">ゴミ箱</button>
+        <button id="bulk-restore-btn" class="btn-ghost hidden">復元</button>
+        <button id="bulk-delete-btn" class="btn-ghost-danger hidden">完全削除</button>
+        <button id="bulk-clear-btn" class="btn-ghost">選択解除</button>
+      </div>
+      <ul id="message-list" class="message-list" aria-label="メール一覧"></ul>
+      <button id="load-more-btn" class="btn-ghost load-more-btn hidden">もっと読み込む</button>
     </section>
 
     <section class="detail-pane">
@@ -70,17 +106,27 @@
         <p>メールを選択してください</p>
       </div>
 
+      <div id="detail-error" class="detail-empty hidden">
+        <div class="empty-illustration">⚠️</div>
+        <p id="detail-error-message"></p>
+        <button id="detail-retry-btn" class="btn-secondary">再試行</button>
+      </div>
+
       <div id="detail-content" class="detail-content hidden">
         <header class="detail-header">
           <h1 id="detail-subject"></h1>
           <div class="detail-meta-row">
-            <div id="detail-avatar" class="avatar"></div>
-            <div class="detail-meta-text">
-              <div id="detail-from"></div>
-              <div id="detail-date" class="muted"></div>
+            <span id="detail-thread-count" class="muted"></span>
+            <button id="star-btn" class="btn-icon" aria-label="ピン留め" title="ピン留め">☆</button>
+            <button id="unread-btn" class="btn-icon" aria-label="未読にする" title="未読にする">📩</button>
+            <button id="archive-btn" class="btn-icon" aria-label="アーカイブ" title="アーカイブ">🗄</button>
+            <button id="trash-btn" class="btn-icon" aria-label="ゴミ箱に移動" title="ゴミ箱に移動">🗑️</button>
+            <button id="restore-btn" class="btn-icon hidden" aria-label="ゴミ箱から復元" title="ゴミ箱から復元">↩️</button>
+            <button id="delete-forever-btn" class="btn-icon hidden" aria-label="完全に削除" title="完全に削除">⛔</button>
+            <div class="label-dropdown-wrap">
+              <button id="label-menu-btn" class="btn-icon" aria-label="ラベル" aria-haspopup="true" title="ラベル">🏷</button>
+              <div id="label-menu" class="label-dropdown hidden" role="menu"></div>
             </div>
-            <button id="star-btn" class="btn-icon" title="ピン留め">☆</button>
-            <button id="unread-btn" class="btn-icon" title="未読にする">📩</button>
             <button id="summarize-btn" class="btn-secondary">🔄 再要約</button>
           </div>
         </header>
@@ -91,10 +137,7 @@
           <div class="summary-row"><span class="summary-label">期日</span><span id="summary-deadline"></span></div>
         </div>
 
-        <div id="detail-body" class="detail-body"></div>
-        <iframe id="detail-html-frame" class="detail-html-frame hidden" sandbox="allow-same-origin allow-popups" title="メール本文(HTML)"></iframe>
-
-        <div id="detail-attachments" class="detail-attachments hidden"></div>
+        <div id="thread-list" class="thread-list"></div>
 
         <div class="reply-section">
           <div class="reply-action-row" id="reply-action-row">
@@ -149,10 +192,11 @@
     </section>
   </div>
 
-  <div id="compose-modal" class="compose-modal hidden">
+  <div id="compose-modal" class="compose-modal hidden" role="dialog" aria-modal="true" aria-labelledby="compose-title">
     <div class="compose-header">
       <span id="compose-title">新規作成</span>
-      <button id="compose-close-btn" class="btn-icon-flat">✕</button>
+      <span id="compose-autosave-status" class="autosave-status" aria-live="polite"></span>
+      <button id="compose-close-btn" class="btn-icon-flat" aria-label="閉じる">✕</button>
     </div>
     <div class="compose-body">
       <input id="compose-to" type="text" placeholder="宛先" />
@@ -181,7 +225,7 @@
     </div>
   </div>
 
-  <div id="toast" class="hidden"></div>
+  <div id="toast" class="hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>
 </body>

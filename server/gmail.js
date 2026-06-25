@@ -91,13 +91,18 @@ async function mapWithConcurrency(items, limit, fn) {
 
 async function listMessages(auth, { maxResults = 20, pageToken, q, folder = 'inbox' } = {}) {
   const gmail = google.gmail({ version: 'v1', auth });
-  const baseQuery = FOLDER_QUERIES[folder] || FOLDER_QUERIES.inbox;
-  const listRes = await gmail.users.messages.list({
-    userId: 'me',
-    maxResults,
-    pageToken,
-    q: q ? `${baseQuery} ${q}` : baseQuery,
-  });
+  const listParams = { userId: 'me', maxResults, pageToken };
+
+  // "label:<id>"形式のfolderはGmailのカスタムラベルを示す。labelIdsで直接絞り込む
+  if (folder.startsWith('label:')) {
+    listParams.labelIds = [folder.slice('label:'.length)];
+    if (q) listParams.q = q;
+  } else {
+    const baseQuery = FOLDER_QUERIES[folder] || FOLDER_QUERIES.inbox;
+    listParams.q = q ? `${baseQuery} ${q}` : baseQuery;
+  }
+
+  const listRes = await gmail.users.messages.list(listParams);
 
   const messages = listRes.data.messages || [];
   const detailed = await mapWithConcurrency(messages, 10, async (m) => {
@@ -125,10 +130,30 @@ async function listMessages(auth, { maxResults = 20, pageToken, q, folder = 'inb
   return { messages: detailed, nextPageToken: listRes.data.nextPageToken || null };
 }
 
+function toMessageDto(raw, { unread = false } = {}) {
+  const headers = raw.payload.headers || [];
+  const { text, html, attachments } = extractBodyAndAttachments(raw.payload);
+  return {
+    id: raw.id,
+    threadId: raw.threadId,
+    from: getHeader(headers, 'From'),
+    to: getHeader(headers, 'To'),
+    cc: getHeader(headers, 'Cc'),
+    subject: getHeader(headers, 'Subject') || '(件名なし)',
+    date: getHeader(headers, 'Date'),
+    messageId: getHeader(headers, 'Message-ID'),
+    body: text,
+    html: html || null,
+    attachments,
+    starred: (raw.labelIds || []).includes('STARRED'),
+    labelIds: raw.labelIds || [],
+    unread,
+  };
+}
+
 async function getMessage(auth, id) {
   const gmail = google.gmail({ version: 'v1', auth });
   const res = await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
-  const headers = res.data.payload.headers || [];
   const wasUnread = (res.data.labelIds || []).includes('UNREAD');
 
   if (wasUnread) {
@@ -139,23 +164,25 @@ async function getMessage(auth, id) {
     });
   }
 
-  const { text, html, attachments } = extractBodyAndAttachments(res.data.payload);
+  return toMessageDto(res.data, { unread: false });
+}
 
-  return {
-    id: res.data.id,
-    threadId: res.data.threadId,
-    from: getHeader(headers, 'From'),
-    to: getHeader(headers, 'To'),
-    cc: getHeader(headers, 'Cc'),
-    subject: getHeader(headers, 'Subject') || '(件名なし)',
-    date: getHeader(headers, 'Date'),
-    messageId: getHeader(headers, 'Message-ID'),
-    body: text,
-    html: html || null,
-    attachments,
-    starred: (res.data.labelIds || []).includes('STARRED'),
-    unread: false,
-  };
+// スレッド内の全メッセージを取得し、未読のものはまとめて既読化する（Gmailの会話ビューと同様の挙動）
+async function getThread(auth, threadId) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  const res = await gmail.users.threads.get({ userId: 'me', id: threadId, format: 'full' });
+  const rawMessages = res.data.messages || [];
+  const unreadOnes = rawMessages.filter((m) => (m.labelIds || []).includes('UNREAD'));
+
+  await mapWithConcurrency(unreadOnes, 5, (m) =>
+    gmail.users.messages.modify({
+      userId: 'me',
+      id: m.id,
+      requestBody: { removeLabelIds: ['UNREAD'] },
+    })
+  );
+
+  return rawMessages.map((m) => toMessageDto(m, { unread: false }));
 }
 
 async function getAttachment(auth, messageId, attachmentId) {
@@ -176,6 +203,26 @@ async function setUnread(auth, id, unread) {
   return { unread: (res.data.labelIds || []).includes('UNREAD') };
 }
 
+// ユーザーが作成したカスタムラベルのみ返す（システムラベルはフォルダ機能で別途扱う）
+async function listLabels(auth) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  const res = await gmail.users.labels.list({ userId: 'me' });
+  return (res.data.labels || [])
+    .filter((l) => l.type === 'user')
+    .map((l) => ({ id: l.id, name: l.name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function addLabel(auth, id, labelId) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  await gmail.users.messages.modify({ userId: 'me', id, requestBody: { addLabelIds: [labelId] } });
+}
+
+async function removeLabel(auth, id, labelId) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  await gmail.users.messages.modify({ userId: 'me', id, requestBody: { removeLabelIds: [labelId] } });
+}
+
 async function setStarred(auth, id, starred) {
   const gmail = google.gmail({ version: 'v1', auth });
   const res = await gmail.users.messages.modify({
@@ -186,6 +233,26 @@ async function setStarred(auth, id, starred) {
       : { removeLabelIds: ['STARRED'] },
   });
   return { starred: (res.data.labelIds || []).includes('STARRED') };
+}
+
+async function archiveMessage(auth, id) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  await gmail.users.messages.modify({ userId: 'me', id, requestBody: { removeLabelIds: ['INBOX'] } });
+}
+
+async function trashMessage(auth, id) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  await gmail.users.messages.trash({ userId: 'me', id });
+}
+
+async function untrashMessage(auth, id) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  await gmail.users.messages.untrash({ userId: 'me', id });
+}
+
+async function deleteMessagePermanently(auth, id) {
+  const gmail = google.gmail({ version: 'v1', auth });
+  await gmail.users.messages.delete({ userId: 'me', id });
 }
 
 // Header injection (CRLF) ガード: ヘッダー値に改行を含めると追加ヘッダーを注入できてしまうため除去する
@@ -365,9 +432,17 @@ async function sendDraft(auth, id) {
 module.exports = {
   listMessages,
   getMessage,
+  getThread,
   sendMessage,
   setStarred,
   setUnread,
+  archiveMessage,
+  trashMessage,
+  untrashMessage,
+  deleteMessagePermanently,
+  listLabels,
+  addLabel,
+  removeLabel,
   getAttachment,
   sanitizeFilename,
   listDrafts,
@@ -375,4 +450,12 @@ module.exports = {
   saveDraft,
   deleteDraft,
   sendDraft,
+  // 以下はテスト用に公開している内部ヘルパー（外部モジュールからの直接利用は想定していない）
+  sanitizeHeaderValue,
+  encodeMimeHeader,
+  encodeAddressList,
+  chunkBase64,
+  buildRawMessage,
+  extractBodyAndAttachments,
+  mapWithConcurrency,
 };
